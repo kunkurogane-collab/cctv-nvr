@@ -1296,16 +1296,26 @@ class Handler(BaseHTTPRequestHandler):
         header: it sends cached Basic credentials until it is closed, so
         "Keluar" could not work, and a browser is recognised by the
         Sec-Fetch-* headers every current one sends.
+
+        Wrong passwords count towards the same lockout as /login, and a
+        locked-out address is refused even with the right one, so this is
+        not a way around the limit.
         """
         hdr = self.headers.get("Authorization", "")
         if not hdr.startswith("Basic ") or self.headers.get("Sec-Fetch-Site"):
+            return False
+        ip = self._client_ip()
+        if login_blocked(ip):
             return False
         try:
             raw = base64.b64decode(hdr[6:]).decode()
         except Exception:
             return False
         u, _, p = raw.partition(":")
-        return check_password(u, p)
+        if check_password(u, p):
+            return True
+        login_failed(ip)
+        return False
 
     def _cookie(self, name):
         # Split by hand: http.cookies.SimpleCookie stops at the first cookie
@@ -1354,8 +1364,14 @@ class Handler(BaseHTTPRequestHandler):
                 or '"https"' in self.headers.get("CF-Visitor", ""))
 
     def _client_ip(self):
-        return (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Real-IP")
-                or self.client_address[0])
+        # nginx overwrites X-Real-IP with the address that connected to it.
+        # CF-Connecting-IP is passed on as the client sent it, so believe it
+        # only when that address is this box itself (cloudflared). A LAN
+        # client could otherwise pick a new "address" for every guess.
+        peer = self.headers.get("X-Real-IP") or self.client_address[0]
+        if peer in ("127.0.0.1", "::1"):
+            return self.headers.get("CF-Connecting-IP") or peer
+        return peer
 
     def _login_page(self, error="", code=200):
         nxt = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("next", ["/"])[0]
